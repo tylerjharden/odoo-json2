@@ -584,6 +584,23 @@ function parseForm(raw) {
   return Object.fromEntries(new URLSearchParams(raw));
 }
 
+function parseTokenBody(req, raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: {} };
+  const contentType = String(req.headers["content-type"] || "").toLowerCase();
+  const isJson = contentType.includes("application/json") || (!contentType.includes("x-www-form-urlencoded") && trimmed.startsWith("{"));
+  if (isJson) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { ok: false };
+      return { ok: true, value: parsed };
+    } catch {
+      return { ok: false };
+    }
+  }
+  return { ok: true, value: parseForm(raw) };
+}
+
 export function authorizationServerMetadata(origin) {
   return {
     issuer: origin,
@@ -772,11 +789,12 @@ export function createHttpHandler(options = {}) {
           text(res, 400, authorizePage({ origin, query: params, locked, error: "PKCE S256 is required." }), "text/html; charset=utf-8");
           return;
         }
-        let accountName = locked || normalizeEnvironmentName(form.account === "custom" ? form.account_custom : form.account);
-        if (locked && accountName !== locked) {
+        const submitted = normalizeEnvironmentName(form.account === "custom" ? form.account_custom : form.account);
+        if (locked && submitted && submitted !== locked) {
           text(res, 400, authorizePage({ origin, query: params, locked, error: `This MCP URL is locked to ${displayEnvironmentName(locked)}.` }), "text/html; charset=utf-8");
           return;
         }
+        const accountName = locked || submitted;
         if (!accountName) {
           text(res, 400, authorizePage({ origin, query: params, locked, error: "Choose an account name. Prod is never the default." }), "text/html; charset=utf-8");
           return;
@@ -830,7 +848,12 @@ export function createHttpHandler(options = {}) {
       if (url.pathname === "/oauth/token" && req.method === "POST") {
         await prune(store);
         const raw = await readBody(req);
-        const form = raw.includes("=") ? parseForm(raw) : raw ? JSON.parse(raw) : {};
+        const parsed = parseTokenBody(req, raw);
+        if (!parsed.ok) {
+          json(res, 400, { error: "invalid_request" });
+          return;
+        }
+        const form = parsed.value;
         if (form.grant_type === "authorization_code") {
           const row = (await readStore(store)).codes[form.code];
           if (!row || row.exp < Date.now() || row.clientId !== form.client_id || row.redirectUri !== form.redirect_uri || !verifyPkce(form.code_verifier, row.challenge)) {
