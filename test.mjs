@@ -6,7 +6,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,6 +43,7 @@ import {
   parseMcpPath,
   lockedAccountFromAuthorizeQuery,
 } from "./http.mjs";
+import * as httpModule from "./http.mjs";
 import { runStoreCli } from "./store-cli.mjs";
 
 const realFetch = globalThis.fetch.bind(globalThis);
@@ -1564,6 +1565,53 @@ await checkAsync("refused postgres connection hides the password", async () => {
   const text = `${thrown.message}\n${thrown.stack}`;
   assert.equal(text.includes(password), false);
   assert.equal(text.includes(connectionString), false);
+});
+
+check("every exported store factory implements load, read, and write", () => {
+  const argsByName = {
+    createFileStore: [join(tmpdir(), `odoo-json2-contract-${process.pid}.json`)],
+    createPostgresJsonStore: [{ connectionString: "postgres://odoo:pw@127.0.0.1:1/odoo" }],
+  };
+  const factories = Object.entries(httpModule).filter(
+    ([name, value]) => /^create.+Store$/.test(name) && typeof value === "function"
+  );
+  assert.ok(factories.length >= 5);
+  for (const [name, factory] of factories) {
+    const store = factory(...(argsByName[name] || [{}]));
+    assert.equal(typeof store.load, "function", `${name} must implement load()`);
+    assert.equal(typeof store.read, "function", `${name} must implement read()`);
+    assert.equal(typeof store.write, "function", `${name} must implement write()`);
+  }
+});
+
+check("runtime modules have no unreferenced top-level declarations or dead handleJsonRpc options", () => {
+  const runtimeFiles = ["server.mjs", "http.mjs", "store-cli.mjs", "bin/odoo-json2.mjs", "api/index.mjs"];
+  const allFiles = [...runtimeFiles, "test.mjs"];
+  const sources = Object.fromEntries(allFiles.map((file) => [file, readFileSync(join(root, file), "utf8")]));
+
+  for (const file of ["server.mjs", "http.mjs", "store-cli.mjs"]) {
+    const src = sources[file];
+    const decls = [
+      ...[...src.matchAll(/^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/gm)].map((m) => m[1]),
+      ...[...src.matchAll(/^(?:export\s+)?const\s+([A-Z][A-Z0-9_]*)\s*=/gm)].map((m) => m[1]),
+    ];
+    for (const name of decls) {
+      const pattern = new RegExp(`\\b${name}\\b`, "g");
+      const total = allFiles.reduce((n, f) => n + (sources[f].match(pattern) || []).length, 0);
+      assert.ok(total > 1, `unreferenced declaration ${file}:${name}`);
+    }
+  }
+
+  const serverSrc = sources["server.mjs"];
+  for (const file of runtimeFiles) {
+    for (const match of sources[file].matchAll(/handleJsonRpc\s*\([^,]+,\s*\{([^}]+)\}\s*\)/g)) {
+      for (const part of match[1].split(",")) {
+        const key = part.trim().split(":")[0].trim();
+        if (!key) continue;
+        assert.match(serverSrc, new RegExp(`\\boptions\\.${key}\\b`), `handleJsonRpc option "${key}" passed in ${file} is never read`);
+      }
+    }
+  }
 });
 
 const postgresTestUrl = process.env.ODOO_JSON2_TEST_DATABASE_URL || "";
