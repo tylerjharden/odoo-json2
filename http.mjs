@@ -167,18 +167,6 @@ export function createFileStore(filePath) {
   };
 }
 
-export function createSharedJsonStore(backend) {
-  if (!backend.data) backend.data = emptyStore();
-  return {
-    read() {
-      return structuredClone(backend.data);
-    },
-    write(next) {
-      backend.data = structuredClone(next);
-    },
-  };
-}
-
 export function parseBlobStoreId(token) {
   const raw = String(token || "");
   const match = raw.match(/^vercel_blob_rw_(.+)_([^_]+)$/);

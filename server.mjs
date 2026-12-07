@@ -17,7 +17,6 @@ const USER_AGENT = "odoo-json2";
 const PROTOCOL_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18"];
 const DEFAULT_PROTOCOL = "2025-03-26";
 const FETCH_TIMEOUT_MS = 30_000;
-const ELICIT_TIMEOUT_MS = 120_000;
 const PROD_ENVIRONMENT_NAMES = new Set(["prod", "production", "live"]);
 const ENVIRONMENT_ORDER = ["dev", "test", "staging", "default", "prod", "production", "live"];
 const ENVIRONMENT_LABELS = {
@@ -265,7 +264,7 @@ export function assertPathSegment(name, value) {
     throw new Error(`${name} must be a non-empty string.`);
   }
   const trimmed = value.trim();
-  if (trimmed.includes("/") || trimmed.includes("\\") || trimmed.split(".").includes("..") || trimmed.includes("..")) {
+  if (trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("..")) {
     throw new Error(`${name} contains an invalid path segment ("/" or "..").`);
   }
   return trimmed;
@@ -608,75 +607,12 @@ export function createStdioParser(onMessage) {
   };
 }
 
-export function elicitationParams(instances) {
-  const names = instances.map((instance) => instance.name);
-  const titles = instances.map((instance) =>
-    isProductionEnvironment(instance.name)
-      ? `${displayEnvironmentName(instance.name)} (production — never implicit)`
-      : displayEnvironmentName(instance.name)
-  );
-  return {
-    message:
-      "Which Odoo environment should this call use? Dev until verified, Test after merge to dev, Prod after merge to main. Prod is never selected automatically.",
-    requestedSchema: {
-      type: "object",
-      properties: {
-        environment: {
-          type: "string",
-          title: "Odoo environment",
-          description: "Required when more than one instance is configured.",
-          enum: names,
-          enumNames: titles,
-        },
-      },
-      required: ["environment"],
-    },
-  };
-}
-
 export function startStdio() {
-  let elicit;
-  let nextServerId = 1;
-  const pending = new Map();
-
-  function sendElicit(instances) {
-    const id = `odoo-env-${nextServerId++}`;
-    writeMessage({
-      jsonrpc: "2.0",
-      id,
-      method: "elicitation/create",
-      params: elicitationParams(instances),
-    });
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        pending.delete(String(id));
-        resolve(null);
-      }, ELICIT_TIMEOUT_MS);
-      pending.set(String(id), {
-        finish(value) {
-          clearTimeout(timer);
-          resolve(value);
-        },
-      });
-    });
-  }
-
   const parser = createStdioParser((msg) => {
     Promise.resolve()
       .then(async () => {
         if (msg == null) return;
-        if (msg.method === "initialize" && isPlainObject(msg.params) && isPlainObject(msg.params.capabilities)) {
-          elicit = msg.params.capabilities.elicitation ? sendElicit : undefined;
-        }
-        if (!msg.method && msg.id != null && pending.has(String(msg.id))) {
-          const waiter = pending.get(String(msg.id));
-          pending.delete(String(msg.id));
-          const action = msg.result && msg.result.action;
-          const content = msg.result && isPlainObject(msg.result.content) ? msg.result.content : null;
-          waiter.finish(action === "accept" && content && content.environment ? content.environment : null);
-          return;
-        }
-        const response = await handleJsonRpc(msg, { elicit });
+        const response = await handleJsonRpc(msg);
         if (response) writeMessage(response);
       })
       .catch((err) => {
