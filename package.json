@@ -17,7 +17,7 @@
     "node": ">=18"
   },
   "scripts": {
-    "check": "node --check server.mjs",
+    "check": "node scripts/check.mjs",
     "prepare": "npm ls pg --depth=0",
     "test": "node test.mjs",
     "start": "node server.mjs",

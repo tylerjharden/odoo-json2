@@ -1,7 +1,7 @@
 /**
- * Vercel Node adapter. Tokens, DCR clients, and instance credentials live in
- * Vercel Blob (BLOB_READ_WRITE_TOKEN) so they survive isolate recycling.
- * /tmp and in-memory stores do not.
+ * Vercel Node adapter. Persistence follows createRuntimeStore() precedence
+ * (Blob, KV, Postgres/Neon, or file); /tmp and in-memory stores do not survive
+ * isolate recycling.
  */
 import { createHttpHandler, createRuntimeStore } from "../http.mjs";
 

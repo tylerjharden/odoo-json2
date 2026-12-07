@@ -155,7 +155,7 @@ node server.mjs
 The process speaks MCP over stdin/stdout (newline-delimited JSON-RPC). Logs go to stderr.
 
 ```bash
-npm run check   # node --check server.mjs
+npm run check   # syntax check all .mjs files, manifests, versions, and Dockerfile
 npm test        # stdio initialize + tools/list; mocked odoo_call (no live Odoo)
 ```
 
