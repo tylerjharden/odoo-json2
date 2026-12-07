@@ -1566,6 +1566,110 @@ await checkAsync("refused postgres connection hides the password", async () => {
   assert.equal(text.includes(connectionString), false);
 });
 
+await checkAsync("OAuth authorize rejects a conflicting account on a locked MCP URL", async () => {
+  const store = createMemoryStore();
+  const http = await startHttp({ store, port: 0 });
+  const base = `http://127.0.0.1:${http.port}`;
+  try {
+    const redirectUri = "http://localhost:8787/callback";
+    const registered = await (
+      await realFetch(`${base}/oauth/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ redirect_uris: [redirectUri] }),
+      })
+    ).json();
+    const { challenge } = pkce();
+    const authorizeUrl = `${base}/oauth/authorize?response_type=code&client_id=${registered.client_id}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent(`${base}/mcp/dev`)}`;
+
+    const mismatch = await realFetch(authorizeUrl, {
+      method: "POST",
+      body: new URLSearchParams({
+        account: "prod",
+        url: "https://prod.example.com",
+        database: "prod-db",
+        api_key: "prod-key",
+      }),
+      redirect: "manual",
+    });
+    assert.equal(mismatch.status, 400);
+    assert.match(await mismatch.text(), /locked to Dev/);
+    assert.deepEqual(Object.keys((await store.read()).accounts), []);
+  } finally {
+    await http.close();
+  }
+});
+
+await checkAsync("OAuth token endpoint returns 400 on malformed JSON and accepts JSON bodies containing '='", async () => {
+  const store = createMemoryStore();
+  const http = await startHttp({ store, port: 0 });
+  const base = `http://127.0.0.1:${http.port}`;
+  try {
+    const redirectUri = "http://localhost:8787/callback?source=mcp";
+    const registered = await (
+      await realFetch(`${base}/oauth/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ redirect_uris: [redirectUri] }),
+      })
+    ).json();
+    const { verifier, challenge } = pkce();
+    const authorizeUrl = `${base}/oauth/authorize?response_type=code&client_id=${registered.client_id}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent(`${base}/mcp/dev`)}`;
+
+    const malformed = await realFetch(`${base}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{bad",
+    });
+    assert.equal(malformed.status, 400);
+    assert.equal((await malformed.json()).error, "invalid_request");
+
+    const posted = await realFetch(authorizeUrl, {
+      method: "POST",
+      body: new URLSearchParams({
+        account: "dev",
+        url: "https://dev.example.com",
+        database: "dev-db",
+        api_key: "dev-key",
+      }),
+      redirect: "manual",
+    });
+    assert.equal(posted.status, 302);
+    const code = new URL(posted.headers.get("location")).searchParams.get("code");
+
+    const badPkce = await realFetch(`${base}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        grant_type: "authorization_code",
+        code,
+        client_id: registered.client_id,
+        redirect_uri: redirectUri,
+        code_verifier: "wrong-verifier",
+      }),
+    });
+    assert.equal(badPkce.status, 400);
+    assert.equal((await badPkce.json()).error, "invalid_grant");
+
+    const tokenRes = await realFetch(`${base}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        grant_type: "authorization_code",
+        code,
+        client_id: registered.client_id,
+        redirect_uri: redirectUri,
+        code_verifier: verifier,
+      }),
+    });
+    assert.equal(tokenRes.status, 200);
+    const tokenBody = await tokenRes.json();
+    assert.ok(tokenBody.access_token);
+  } finally {
+    await http.close();
+  }
+});
+
 const postgresTestUrl = process.env.ODOO_JSON2_TEST_DATABASE_URL || "";
 if (!postgresTestUrl) {
   if (process.env.ODOO_JSON2_REQUIRE_POSTGRES) {
