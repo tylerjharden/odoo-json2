@@ -30,7 +30,7 @@ const ENVIRONMENT_LABELS = {
   live: "Live",
 };
 
-function log(...args) {
+export function log(...args) {
   process.stderr.write(
     args
       .map((a) => (typeof a === "string" ? a : a instanceof Error ? a.stack || a.message : JSON.stringify(a)))
@@ -38,7 +38,7 @@ function log(...args) {
   );
 }
 
-function isPlainObject(value) {
+export function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 

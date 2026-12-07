@@ -6,7 +6,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1564,6 +1564,44 @@ await checkAsync("refused postgres connection hides the password", async () => {
   const text = `${thrown.message}\n${thrown.stack}`;
   assert.equal(text.includes(password), false);
   assert.equal(text.includes(connectionString), false);
+});
+
+check("no runtime module duplicates top-level helper functions", () => {
+  const runtimeFiles = ["server.mjs", "http.mjs", "store-cli.mjs", "bin/odoo-json2.mjs", "api/index.mjs"];
+  const seen = new Map();
+  for (const file of runtimeFiles) {
+    const src = readFileSync(join(root, file), "utf8");
+    for (const match of src.matchAll(/^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/gm)) {
+      const name = match[1];
+      if (!seen.has(name)) seen.set(name, []);
+      seen.get(name).push(file);
+    }
+  }
+  const duplicates = [...seen.entries()].filter(([, files]) => files.length > 1);
+  assert.deepEqual(
+    duplicates,
+    [],
+    `duplicate top-level functions across runtime modules: ${duplicates.map(([n, f]) => `${n} (${f.join(", ")})`).join("; ")}`
+  );
+});
+
+check("runtime entrypoints use isEntrypoint instead of raw process.argv[1] path checks", () => {
+  for (const file of ["http.mjs", "store-cli.mjs", "bin/odoo-json2.mjs", "api/index.mjs"]) {
+    const src = readFileSync(join(root, file), "utf8");
+    assert.equal(
+      /process\.argv\[1\]/.test(src) && !/\bisEntrypoint\s*\(/.test(src),
+      false,
+      `${file} checks process.argv[1] without isEntrypoint()`
+    );
+  }
+  const dir = mkdtempSync(join(tmpdir(), "odoo-json2-http-link-"));
+  try {
+    const link = join(dir, "http-link.mjs");
+    symlinkSync(join(root, "http.mjs"), link);
+    assert.equal(isEntrypoint(link, new URL("./http.mjs", import.meta.url).href), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 const postgresTestUrl = process.env.ODOO_JSON2_TEST_DATABASE_URL || "";

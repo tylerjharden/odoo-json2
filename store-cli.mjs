@@ -3,6 +3,7 @@ import { createInterface } from "node:readline/promises";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 
 import { OAUTH_MAPS, STORE_KINDS, connectionSecrets, emptyStore, redactText } from "./http.mjs";
+import { isPlainObject } from "./server.mjs";
 
 const ACTIONS = Object.freeze({
   add: "+",
@@ -258,10 +259,6 @@ function resolveEndpoint({ kind, overrides }, env, kinds) {
 
 function isRecordMap(value) {
   return isPlainObject(value) && Object.values(value).every(isPlainObject);
-}
-
-function isPlainObject(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function parseDocument(loaded, side, where) {

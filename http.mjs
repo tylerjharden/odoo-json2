@@ -14,7 +14,6 @@ import { createServer } from "node:http";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 
 import {
   SERVER_VERSION,
@@ -23,6 +22,8 @@ import {
   isProductionEnvironment,
   normalizeEnvironmentName,
   displayEnvironmentName,
+  isEntrypoint,
+  log,
 } from "./server.mjs";
 
 const ACCESS_TTL_MS = 8 * 60 * 60 * 1000;
@@ -42,13 +43,6 @@ const NOTION_REDIRECTS = [
 ];
 
 const OAUTH_SCOPES = ["default", "odoo", "mcp"];
-
-function log(...args) {
-  process.stderr.write(
-    args.map((a) => (typeof a === "string" ? a : a instanceof Error ? a.stack || a.message : JSON.stringify(a))).join(" ") +
-      "\n"
-  );
-}
 
 function token() {
   return randomBytes(32).toString("base64url");
@@ -536,15 +530,19 @@ function grantedScope(raw) {
   return known.length ? known.join(" ") : "odoo";
 }
 
+const CORS_HEADERS = Object.freeze({
+  "access-control-allow-origin": "*",
+  "access-control-allow-headers": "Authorization, Content-Type, Mcp-Session-Id, Accept",
+  "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+  "access-control-expose-headers": "WWW-Authenticate, Mcp-Session-Id",
+});
+
 function json(res, status, body, extraHeaders = {}) {
   const raw = JSON.stringify(body);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
-    "access-control-allow-origin": "*",
-    "access-control-allow-headers": "Authorization, Content-Type, Mcp-Session-Id, Accept",
-    "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
-    "access-control-expose-headers": "WWW-Authenticate, Mcp-Session-Id",
+    ...CORS_HEADERS,
     ...extraHeaders,
   });
   res.end(raw);
@@ -690,12 +688,7 @@ export function createHttpHandler(options = {}) {
       const url = new URL(req.url || "/", origin);
 
       if (req.method === "OPTIONS") {
-        res.writeHead(204, {
-          "access-control-allow-origin": "*",
-          "access-control-allow-headers": "Authorization, Content-Type, Mcp-Session-Id, Accept",
-          "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
-          "access-control-expose-headers": "WWW-Authenticate, Mcp-Session-Id",
-        });
+        res.writeHead(204, CORS_HEADERS);
         res.end();
         return;
       }
@@ -942,8 +935,7 @@ export function startHttp(options = {}) {
   });
 }
 
-const self = fileURLToPath(import.meta.url);
-if (process.argv[1] && resolve(process.argv[1]) === self) {
+if (isEntrypoint(process.argv[1], import.meta.url)) {
   startHttp({ store: createRuntimeStore() }).then(({ port }) => {
     log(`odoo-json2 ${SERVER_VERSION} HTTP MCP on :${port} (OAuth accounts)`);
   });
