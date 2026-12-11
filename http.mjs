@@ -24,6 +24,7 @@ import {
   normalizeEnvironmentName,
   displayEnvironmentName,
 } from "./server.mjs";
+import { assertPreviewStore, withPreviewStamp } from "./preview-store.mjs";
 
 const ACCESS_TTL_MS = 8 * 60 * 60 * 1000;
 const REFRESH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -451,7 +452,9 @@ export const STORE_KINDS = Object.freeze({
 });
 
 export function createRuntimeStore(env = process.env) {
-  const kind = STORE_KINDS[selectStoreBackend(env)];
+  const backend = selectStoreBackend(env);
+  assertPreviewStore(env, backend);
+  const kind = STORE_KINDS[backend];
   const config = Object.fromEntries(
     Object.entries(kind.slots).map(([name, slot]) => [name, env[slot.env] || slot.fallback])
   );
@@ -682,7 +685,8 @@ async function lookupAccount(store, accessToken) {
 
 export function createHttpHandler(options = {}) {
   const store = options.store || createMemoryStore();
-  const fallbackOrigin = (options.publicUrl || process.env.ODOO_JSON2_PUBLIC_URL || "").replace(/\/$/, "");
+  const env = options.env ?? process.env;
+  const fallbackOrigin = (options.publicUrl || env.ODOO_JSON2_PUBLIC_URL || "").replace(/\/$/, "");
 
   return async (req, res) => {
     try {
@@ -728,12 +732,12 @@ export function createHttpHandler(options = {}) {
         const clientId = token();
         const clientName = typeof body.client_name === "string" && body.client_name ? body.client_name : "mcp";
         await mutate(store, (data) => {
-          data.clients[clientId] = {
+          data.clients[clientId] = withPreviewStamp({
             client_id: clientId,
             redirect_uris: redirectUris,
             token_endpoint_auth_method: "none",
             client_name: clientName,
-          };
+          }, env);
         });
         json(res, 201, {
           client_id: clientId,
@@ -797,7 +801,7 @@ export function createHttpHandler(options = {}) {
         const accountId = token();
         const code = token();
         await mutate(store, (data) => {
-          data.accounts[accountId] = {
+          data.accounts[accountId] = withPreviewStamp({
             id: accountId,
             name: accountName,
             label: displayEnvironmentName(accountName),
@@ -808,15 +812,15 @@ export function createHttpHandler(options = {}) {
             keyVar: "connected account API key",
             dbVar: "connected account database",
             production: isProductionEnvironment(accountName),
-          };
-          data.codes[code] = {
+          }, env);
+          data.codes[code] = withPreviewStamp({
             clientId,
             redirectUri,
             challenge,
             accountId,
             scope: grantedScope(params.scope),
             exp: Date.now() + CODE_TTL_MS,
-          };
+          }, env);
         });
         const next = new URL(redirectUri);
         next.searchParams.set("code", code);
@@ -841,8 +845,8 @@ export function createHttpHandler(options = {}) {
           const refresh = token();
           await mutate(store, (data) => {
             delete data.codes[form.code];
-            data.tokens[access] = { kind: "access", accountId: row.accountId, exp: Date.now() + ACCESS_TTL_MS, scope: row.scope || "odoo" };
-            data.tokens[refresh] = { kind: "refresh", accountId: row.accountId, exp: Date.now() + REFRESH_TTL_MS, scope: row.scope || "odoo" };
+            data.tokens[access] = withPreviewStamp({ kind: "access", accountId: row.accountId, exp: Date.now() + ACCESS_TTL_MS, scope: row.scope || "odoo" }, env);
+            data.tokens[refresh] = withPreviewStamp({ kind: "refresh", accountId: row.accountId, exp: Date.now() + REFRESH_TTL_MS, scope: row.scope || "odoo" }, env);
           });
           json(res, 200, {
             access_token: access,
@@ -861,7 +865,7 @@ export function createHttpHandler(options = {}) {
           }
           const access = token();
           await mutate(store, (data) => {
-            data.tokens[access] = { kind: "access", accountId: row.accountId, exp: Date.now() + ACCESS_TTL_MS, scope: row.scope || "odoo" };
+            data.tokens[access] = withPreviewStamp({ kind: "access", accountId: row.accountId, exp: Date.now() + ACCESS_TTL_MS, scope: row.scope || "odoo" }, env);
           });
           json(res, 200, {
             access_token: access,
