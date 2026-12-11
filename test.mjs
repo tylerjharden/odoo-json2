@@ -4,9 +4,9 @@
  * Does not contact a real Odoo and does not use a live API key.
  */
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, symlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,12 +29,15 @@ import {
   startHttp,
   createMemoryStore,
   createBlobJsonStore,
+  createKvJsonStore,
   createRuntimeStore,
   createFileStore,
   parseBlobStoreId,
   selectStoreBackend,
   createPostgresJsonStore,
   emptyStore,
+  OAUTH_MAPS,
+  STORE_KINDS,
   authorizationServerMetadata,
   protectedResourceMetadata,
   parseMcpPath,
@@ -48,6 +51,8 @@ import {
   removePreviewPr,
 } from "./preview-store.mjs";
 import { runPreviewWorkflow } from "./scripts/preview-branch.mjs";
+import { runStoreCli } from "./store-cli.mjs";
+import vercelHandler, { config as vercelConfig } from "./api/index.mjs";
 
 const realFetch = globalThis.fetch.bind(globalThis);
 
@@ -82,6 +87,20 @@ async function checkAsync(name, fn) {
     ok(name);
   } catch (err) {
     fail(name, err);
+  }
+}
+
+function withTempDir(prefix, fn) {
+  const dir = mkdtempSync(join(tmpdir(), `odoo-json2-${prefix}-${process.pid}-`));
+  const cleanup = () => rmSync(dir, { recursive: true, force: true });
+  try {
+    const out = fn(dir);
+    if (out && typeof out.then === "function") return out.finally(cleanup);
+    cleanup();
+    return out;
+  } catch (err) {
+    cleanup();
+    throw err;
   }
 }
 
@@ -240,12 +259,12 @@ check("parseOdooOrigin rejects a path", () => {
 check("isEntrypoint follows npm bin symlinks", () => {
   const self = fileURLToPath(new URL("./server.mjs", import.meta.url));
   assert.equal(isEntrypoint(self, new URL("./server.mjs", import.meta.url).href), true);
-  const dir = join(tmpdir(), `odoo-json2-bin-${process.pid}`);
-  mkdirSync(dir, { recursive: true });
-  const link = join(dir, "odoo-json2");
-  symlinkSync(self, link);
-  assert.equal(isEntrypoint(link, new URL("./server.mjs", import.meta.url).href), true);
-  assert.equal(isEntrypoint(join(root, "test.mjs"), new URL("./server.mjs", import.meta.url).href), false);
+  withTempDir("bin", (dir) => {
+    const link = join(dir, "odoo-json2");
+    symlinkSync(self, link);
+    assert.equal(isEntrypoint(link, new URL("./server.mjs", import.meta.url).href), true);
+    assert.equal(isEntrypoint(join(root, "test.mjs"), new URL("./server.mjs", import.meta.url).href), false);
+  });
 });
 
 check("assertPathSegment rejects slash and ..", () => {
@@ -330,23 +349,24 @@ await checkAsync("MCP stdio initialize, tools/list, ping", async () => {
 });
 
 await checkAsync("MCP stdio via npm-style bin symlink (npx launch)", async () => {
-  const dir = join(tmpdir(), `odoo-json2-npx-${process.pid}`);
-  mkdirSync(join(dir, "node_modules", ".bin"), { recursive: true });
-  const link = join(dir, "node_modules", ".bin", "odoo-json2");
-  symlinkSync(join(root, "server.mjs"), link);
-  const client = spawnServer({}, link);
-  try {
-    const init = await client.request(1, "initialize", {
-      protocolVersion: "2025-03-26",
-      capabilities: {},
-      clientInfo: { name: "odoo-json2-test", version: "0.0.0" },
-    });
-    assert.deepEqual(init.result.serverInfo, { name: "odoo-json2", version: SERVER_VERSION });
-    const listed = await client.request(2, "tools/list", {});
-    assert.deepEqual(listed.result.tools.map((t) => t.name).sort(), ["odoo_call", "odoo_version"]);
-  } finally {
-    client.close();
-  }
+  await withTempDir("npx", async (dir) => {
+    mkdirSync(join(dir, "node_modules", ".bin"), { recursive: true });
+    const link = join(dir, "node_modules", ".bin", "odoo-json2");
+    symlinkSync(join(root, "server.mjs"), link);
+    const client = spawnServer({}, link);
+    try {
+      const init = await client.request(1, "initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "odoo-json2-test", version: "0.0.0" },
+      });
+      assert.deepEqual(init.result.serverInfo, { name: "odoo-json2", version: SERVER_VERSION });
+      const listed = await client.request(2, "tools/list", {});
+      assert.deepEqual(listed.result.tools.map((t) => t.name).sort(), ["odoo_call", "odoo_version"]);
+    } finally {
+      client.close();
+    }
+  });
 });
 
 await checkAsync("MCP stdio via package bin wrapper", async () => {
@@ -663,7 +683,8 @@ await checkAsync("HTTP OAuth connect Dev then call odoo_version on that account"
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
     });
     assert.equal(unauth.status, 401);
-    assert.match(unauth.headers.get("www-authenticate") || "", /resource_metadata=/);
+    assert.match(unauth.headers.get("www-authenticate") || "", /resource_metadata="[^"]+\/\.well-known\/oauth-protected-resource\/mcp"/);
+    assert.equal(unauth.headers.get("access-control-expose-headers"), "WWW-Authenticate, Mcp-Session-Id");
 
     const registered = await (
       await realFetch(`${base}/oauth/register`, {
@@ -734,6 +755,132 @@ await checkAsync("HTTP OAuth connect Dev then call odoo_version on that account"
       ["odoo_call", "odoo_version"]
     );
     assert.equal(listed.result.tools[0].inputSchema.properties.environment, undefined);
+    assert.deepEqual(
+      Object.keys(store.read()),
+      OAUTH_MAPS.map((map) => map.name)
+    );
+  } finally {
+    await http.close();
+  }
+});
+
+await checkAsync("Notion dynamic registration and PKCE S256", async () => {
+  const notionRedirect = "https://app.notion.com/workflows/mcp/oauth/callback";
+  const store = createMemoryStore();
+  const http = await startHttp({ store, port: 0 });
+  const base = `http://127.0.0.1:${http.port}`;
+  try {
+    const rejected = await realFetch(`${base}/oauth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Notion",
+        redirect_uris: ["https://evil.example/callback"],
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+      }),
+    });
+    assert.equal(rejected.status, 400);
+    assert.equal((await rejected.json()).error, "invalid_redirect_uri");
+    assert.deepEqual(Object.keys((await store.read()).clients), []);
+
+    const registeredResponse = await realFetch(`${base}/oauth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({
+        client_name: "Notion",
+        redirect_uris: [notionRedirect],
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        scope: "mcp",
+      }),
+    });
+    assert.equal(registeredResponse.status, 201);
+    const registered = await registeredResponse.json();
+    assert.equal(registered.client_name, "Notion");
+    assert.equal(registered.token_endpoint_auth_method, "none");
+    assert.equal(registered.client_secret, undefined);
+    assert.deepEqual(registered.redirect_uris, [notionRedirect]);
+
+    const { verifier, challenge } = pkce();
+    const authorizeUrl = `${base}/oauth/authorize?response_type=code&client_id=${registered.client_id}&redirect_uri=${encodeURIComponent(notionRedirect)}&code_challenge=${challenge}&code_challenge_method=S256&state=notion-state&scope=mcp&resource=${encodeURIComponent(`${base}/mcp`)}`;
+    const posted = await realFetch(authorizeUrl, {
+      method: "POST",
+      body: new URLSearchParams({
+        account: "dev",
+        url: "https://dev.example.com",
+        database: "dev-db",
+        api_key: "dev-key",
+      }),
+      redirect: "manual",
+    });
+    assert.equal(posted.status, 302);
+    const location = new URL(posted.headers.get("location"));
+    assert.equal(location.origin + location.pathname, notionRedirect);
+    assert.equal(location.searchParams.get("state"), "notion-state");
+    assert.equal(location.searchParams.get("iss"), base);
+    const code = location.searchParams.get("code");
+
+    const tokenResponse = await realFetch(`${base}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        client_id: registered.client_id,
+        redirect_uri: notionRedirect,
+        code_verifier: verifier,
+      }),
+    });
+    assert.equal(tokenResponse.status, 200);
+    const tokenBody = await tokenResponse.json();
+    assert.equal(tokenBody.token_type, "bearer");
+    assert.equal(tokenBody.scope, "mcp");
+    assert.ok(tokenBody.access_token);
+    assert.ok(tokenBody.refresh_token);
+
+    const plain = await realFetch(`${base}/oauth/authorize?response_type=code&client_id=${registered.client_id}&redirect_uri=${encodeURIComponent(notionRedirect)}&code_challenge=${challenge}&code_challenge_method=plain`, {
+      method: "POST",
+      body: new URLSearchParams({ account: "dev", url: "https://dev.example.com", database: "dev-db", api_key: "dev-key" }),
+      redirect: "manual",
+    });
+    assert.equal(plain.status, 400);
+    assert.match(await plain.text(), /PKCE S256 is required/);
+
+    const initialized = await realFetch(`${base}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${tokenBody.access_token}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "Notion", version: "1.0" } },
+      }),
+    });
+    assert.equal(initialized.status, 200);
+    const initBody = await initialized.json();
+    assert.equal(initBody.result.serverInfo.name, "odoo-json2");
+
+    const refreshed = await (
+      await realFetch(`${base}/oauth/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: tokenBody.refresh_token,
+          client_id: registered.client_id,
+        }),
+      })
+    ).json();
+    assert.ok(refreshed.access_token);
+    assert.equal(refreshed.refresh_token, tokenBody.refresh_token);
+    assert.equal(refreshed.scope, "mcp");
   } finally {
     await http.close();
   }
@@ -848,6 +995,16 @@ function mockBlobFetch() {
   return { token, storeId, fetchImpl, files };
 }
 
+function mockKvFetch() {
+  const values = new Map();
+  const fetchImpl = async (_url, init) => {
+    const [command, key, value] = JSON.parse(init.body);
+    if (command === "SET") values.set(key, value);
+    return mockResponse(200, { result: command === "GET" ? values.get(key) ?? null : "OK" });
+  };
+  return { values, fetchImpl };
+}
+
 await checkAsync("durable Blob store survives a second isolate with the same bearer", async () => {
   const blob = mockBlobFetch();
   assert.equal(parseBlobStoreId(blob.token), blob.storeId);
@@ -923,10 +1080,12 @@ check("createRuntimeStore prefers Blob over a local file path", () => {
     ODOO_JSON2_STORE: "/tmp/should-not-use.json",
   });
   assert.equal(typeof store.read().then, "function");
-  const file = createRuntimeStore({ ODOO_JSON2_STORE: "/tmp/odoo-json2-runtime-file.json" });
-  assert.equal(typeof createFileStore, "function");
-  file.write({ clients: { x: 1 }, codes: {}, tokens: {}, accounts: {} });
-  assert.equal(file.read().clients.x, 1);
+  withTempDir("runtime-file", (dir) => {
+    const file = createRuntimeStore({ ODOO_JSON2_STORE: join(dir, "store.json") });
+    assert.equal(typeof createFileStore, "function");
+    file.write({ clients: { x: 1 }, codes: {}, tokens: {}, accounts: {} });
+    assert.equal(file.read().clients.x, 1);
+  });
 });
 
 check("selectStoreBackend precedence is blob, kv, postgres, then file", () => {
@@ -974,14 +1133,103 @@ check("createRuntimeStore follows selectStoreBackend for blob, postgres, and fil
     DATABASE_URL: "postgres://odoo:pw@127.0.0.1:1/db",
   });
   assert.equal(typeof postgresStore.close, "function");
-  const file = createRuntimeStore({
-    DATABASE_URL: "",
-    KV_REST_API_TOKEN: "only-half",
-    ODOO_JSON2_STORE: "/tmp/odoo-json2-empty-database-url.json",
+  withTempDir("empty-db-url", (dir) => {
+    const file = createRuntimeStore({
+      DATABASE_URL: "",
+      KV_REST_API_TOKEN: "only-half",
+      ODOO_JSON2_STORE: join(dir, "store.json"),
+    });
+    assert.equal(file.close, undefined);
+    file.write({ clients: { y: 1 }, codes: {}, tokens: {}, accounts: {} });
+    assert.equal(file.read().clients.y, 1);
   });
-  assert.equal(file.close, undefined);
-  file.write({ clients: { y: 1 }, codes: {}, tokens: {}, accounts: {} });
-  assert.equal(file.read().clients.y, 1);
+});
+
+check("each store kind's default secret variables select that kind", () => {
+  for (const [name, kind] of Object.entries(STORE_KINDS)) {
+    const env = Object.fromEntries(
+      Object.values(kind.slots)
+        .filter((slot) => slot.secret)
+        .map((slot) => [slot.env, "set"])
+    );
+    assert.equal(selectStoreBackend(env), name);
+  }
+});
+
+await checkAsync("store load tells a missing document from a stored one", async () => {
+  const doc = sampleOAuthDocument();
+  withTempDir("load", (dir) => {
+    const path = join(dir, "store.json");
+    const file = createFileStore(path);
+    assert.deepEqual(file.load(), { found: false });
+    assert.deepEqual(file.read(), emptyStore());
+    file.write(doc);
+    assert.deepEqual(file.load(), { found: true, text: JSON.stringify(doc) });
+    writeFileSync(path, "{not json");
+    assert.deepEqual(file.load(), { found: true, text: "{not json" });
+    assert.deepEqual(file.read(), emptyStore());
+  });
+
+  const blob = mockBlobFetch();
+  const blobStore = createBlobJsonStore({ token: blob.token, fetchImpl: blob.fetchImpl });
+  assert.deepEqual(await blobStore.load(), { found: false });
+  assert.deepEqual(await blobStore.read(), emptyStore());
+  await blobStore.write(doc);
+  assert.deepEqual(await blobStore.load(), { found: true, text: JSON.stringify(doc) });
+  assert.deepEqual(await blobStore.read(), doc);
+
+  const kv = mockKvFetch();
+  const kvStore = createKvJsonStore({ url: "https://kv.example", token: "kv-token", fetchImpl: kv.fetchImpl });
+  assert.deepEqual(await kvStore.load(), { found: false });
+  assert.deepEqual(await kvStore.read(), emptyStore());
+  await kvStore.write(doc);
+  assert.deepEqual(await kvStore.load(), { found: true, text: JSON.stringify(doc) });
+  assert.deepEqual(await kvStore.read(), doc);
+
+  assert.deepEqual(createMemoryStore(null).load(), { found: false });
+  assert.deepEqual(createMemoryStore(doc).load(), { found: true, text: JSON.stringify(doc) });
+});
+
+check("file store creates its directory on write and replaces the file with mode 0600", () => {
+  withTempDir("write", (baseDir) => {
+    const dir = join(baseDir, "store-dir");
+    const path = join(dir, "nested", "store.json");
+    const store = createFileStore(path);
+    assert.equal(existsSync(dir), false);
+    store.write(emptyStore());
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    chmodSync(path, 0o644);
+    store.write(sampleOAuthDocument());
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    assert.deepEqual(readdirSync(join(dir, "nested")), ["store.json"]);
+    assert.deepEqual(store.read(), sampleOAuthDocument());
+  });
+});
+
+await checkAsync("blob and kv stores never fall back to ambient credentials", async () => {
+  const names = ["BLOB_READ_WRITE_TOKEN", "KV_REST_API_URL", "KV_REST_API_TOKEN"];
+  const saved = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  const blob = mockBlobFetch();
+  process.env.BLOB_READ_WRITE_TOKEN = blob.token;
+  process.env.KV_REST_API_URL = "https://ambient-kv.example";
+  process.env.KV_REST_API_TOKEN = "ambient-kv-token";
+  try {
+    await assert.rejects(createBlobJsonStore({ fetchImpl: blob.fetchImpl }).load(), /store id missing/);
+    const sent = [];
+    const kvStore = createKvJsonStore({
+      fetchImpl: async (url, init) => {
+        sent.push([url, init.headers.authorization]);
+        return mockResponse(200, { result: null });
+      },
+    });
+    await kvStore.load();
+    assert.deepEqual(sent, [["", "Bearer "]]);
+  } finally {
+    for (const name of names) {
+      if (saved[name] === undefined) delete process.env[name];
+      else process.env[name] = saved[name];
+    }
+  }
 });
 
 function sampleOAuthDocument() {
@@ -1015,6 +1263,319 @@ function sampleOAuthDocument() {
   };
 }
 
+const STORE_NOW = Date.parse("2026-10-22T00:00:00Z");
+const STORE_DATABASE_URL = "postgres://odoo:pw-9f3a@db.test/odoo";
+const BLOB_TO_POSTGRES = ["--from", "blob:token=LEGACY_BLOB_TOKEN", "--to", "postgres"];
+const BLOB_PATH = "odoo-json2-oauth-store.json";
+
+function storeFixture() {
+  const doc = sampleOAuthDocument();
+  doc.codes["raw-code-key"] = {
+    clientId: "client-1",
+    redirectUri: "http://localhost:8787/callback",
+    challenge: "challenge",
+    accountId: "dev",
+    exp: STORE_NOW + 60_000,
+  };
+  doc.tokens["raw-token-key"] = { kind: "refresh", accountId: "dev", exp: STORE_NOW + 3_600_000 };
+  doc.tokens["expired-token-key"] = { kind: "access", accountId: "dev", exp: STORE_NOW - 1 };
+  return doc;
+}
+
+async function seedBlob(blob, doc) {
+  await createBlobJsonStore({ token: blob.token, storeId: blob.storeId, fetchImpl: blob.fetchImpl }).write(doc);
+}
+
+function sortedKeys(_key, value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  return Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)));
+}
+
+// jsonb reorders object keys, so the stand-in hands back sorted keys.
+function postgresStandIn(initial = null) {
+  let text = initial === null || typeof initial === "string" ? initial : JSON.stringify(initial, sortedKeys);
+  const pg = {
+    writes: 0,
+    load: async () => (text === null ? { found: false } : { found: true, text }),
+    write: async (doc) => {
+      pg.writes += 1;
+      text = JSON.stringify(doc, sortedKeys);
+    },
+    doc: () => JSON.parse(text),
+  };
+  return pg;
+}
+
+function storeIo({ blob, pg, prompt = null }) {
+  const lines = [];
+  const opened = [];
+  let blobPuts = 0;
+  const fetchImpl = (url, init = {}) => {
+    if (init.method === "PUT") blobPuts += 1;
+    return blob.fetchImpl(url, init);
+  };
+  const io = {
+    env: { LEGACY_BLOB_TOKEN: blob.token, DATABASE_URL: STORE_DATABASE_URL },
+    kinds: {
+      ...STORE_KINDS,
+      blob: {
+        ...STORE_KINDS.blob,
+        open: (config) => {
+          opened.push(["blob", config.token]);
+          return createBlobJsonStore({ token: config.token, pathname: config.path, storeId: blob.storeId, fetchImpl });
+        },
+      },
+      postgres: {
+        ...STORE_KINDS.postgres,
+        open: (config) => {
+          opened.push(["postgres", config.url]);
+          return pg;
+        },
+      },
+    },
+    now: () => STORE_NOW,
+    out: (line) => lines.push(line),
+    err: (line) => lines.push(line),
+    prompt,
+  };
+  return { io, lines, opened, blobPuts: () => blobPuts };
+}
+
+function scriptedPrompt(answers) {
+  const asked = [];
+  return {
+    asked,
+    ask: async (question) => {
+      asked.push(question);
+      if (!answers.length) throw new Error("unexpected prompt");
+      return answers.shift();
+    },
+    close() {},
+  };
+}
+
+function assertNoStoreSecrets(lines, blob) {
+  const text = lines.join("\n");
+  for (const secret of [blob.token, STORE_DATABASE_URL, "pw-9f3a", "secret-key", "raw-token-key", "raw-code-key", "expired-token-key"]) {
+    assert.equal(text.includes(secret), false, "store output holds a fixture secret");
+  }
+}
+
+function assertCopied(written) {
+  const fixture = storeFixture();
+  assert.deepEqual(written.clients, fixture.clients);
+  assert.deepEqual(written.accounts, fixture.accounts);
+  assert.deepEqual(written.tokens, { "raw-token-key": fixture.tokens["raw-token-key"] });
+  assert.deepEqual(written.codes, {});
+}
+
+await checkAsync("store sync copies Blob into Postgres and a second run changes nothing", async () => {
+  const blob = mockBlobFetch();
+  await seedBlob(blob, storeFixture());
+  const pg = postgresStandIn();
+  const { io, lines, opened } = storeIo({ blob, pg });
+  const argv = ["sync", ...BLOB_TO_POSTGRES, "--apply"];
+  assert.equal(await runStoreCli(argv, io), 0);
+  assert.deepEqual(opened, [
+    ["blob", blob.token],
+    ["postgres", STORE_DATABASE_URL],
+  ]);
+  assertCopied(pg.doc());
+  assert.equal(pg.writes, 1);
+  const tokenLabel = `#${createHash("sha256").update("raw-token-key").digest("hex").slice(0, 8)}`;
+  assert.ok(lines.some((line) => line.startsWith(`+ tokens/${tokenLabel}`)));
+  assert.equal(await runStoreCli(argv, io), 0);
+  assert.equal(pg.writes, 1);
+  assert.equal(lines.at(-1), "Nothing to change.");
+  assertNoStoreSecrets(lines, blob);
+});
+
+await checkAsync("store sync copies Postgres into Blob and a second run changes nothing", async () => {
+  const blob = mockBlobFetch();
+  const pg = postgresStandIn(storeFixture());
+  const { io, lines, blobPuts } = storeIo({ blob, pg });
+  const argv = ["sync", "--from", "postgres", "--to", "blob:token=LEGACY_BLOB_TOKEN", "--apply"];
+  assert.equal(await runStoreCli(argv, io), 0);
+  assertCopied(JSON.parse(blob.files.get(BLOB_PATH)));
+  assert.equal(blobPuts(), 1);
+  assert.equal(await runStoreCli(argv, io), 0);
+  assert.equal(blobPuts(), 1);
+  assert.equal(pg.writes, 0);
+  assert.equal(lines.at(-1), "Nothing to change.");
+  assertNoStoreSecrets(lines, blob);
+});
+
+await checkAsync("store sync writes a differing client only with --prefer", async () => {
+  const blob = mockBlobFetch();
+  await seedBlob(blob, storeFixture());
+  const renamed = { ...storeFixture().clients["client-1"], client_name: "renamed" };
+  const pg = postgresStandIn({ ...emptyStore(), clients: { "client-1": renamed } });
+  const { io, lines } = storeIo({ blob, pg });
+  assert.equal(await runStoreCli(["sync", ...BLOB_TO_POSTGRES, "--apply"], io), 2);
+  assert.equal(pg.writes, 0);
+  assert.ok(lines.some((line) => line.startsWith("! clients/client-1") && line.includes("client_name")));
+  assert.equal(await runStoreCli(["sync", ...BLOB_TO_POSTGRES, "--apply", "--prefer", "target"], io), 0);
+  assert.deepEqual(pg.doc().clients["client-1"], renamed);
+  assert.deepEqual(pg.doc().accounts, storeFixture().accounts);
+  assert.equal(await runStoreCli(["sync", ...BLOB_TO_POSTGRES, "--apply", "--prefer", "source"], io), 0);
+  assert.deepEqual(pg.doc().clients["client-1"], storeFixture().clients["client-1"]);
+});
+
+await checkAsync("store migrate refuses a target that holds a record and fills an empty one", async () => {
+  const blob = mockBlobFetch();
+  await seedBlob(blob, storeFixture());
+  const held = postgresStandIn({ ...emptyStore(), tokens: { "old-token": { kind: "access", accountId: "x", exp: 1 } } });
+  assert.equal(await runStoreCli(["migrate", ...BLOB_TO_POSTGRES, "--apply"], storeIo({ blob, pg: held }).io), 2);
+  assert.equal(held.writes, 0);
+  const empty = postgresStandIn();
+  assert.equal(await runStoreCli(["migrate", ...BLOB_TO_POSTGRES, "--apply"], storeIo({ blob, pg: empty }).io), 0);
+  assertCopied(empty.doc());
+});
+
+await checkAsync("store refuses an absent or corrupt source and a corrupt target without writing", async () => {
+  const blob = mockBlobFetch();
+  const pg = postgresStandIn();
+  const { io, lines } = storeIo({ blob, pg });
+  const argv = ["sync", ...BLOB_TO_POSTGRES, "--apply"];
+  assert.equal(await runStoreCli(argv, io), 2);
+  blob.files.set(BLOB_PATH, '{"raw-code-key": x}');
+  assert.equal(await runStoreCli(argv, io), 2);
+  blob.files.set(BLOB_PATH, JSON.stringify({ ...emptyStore(), clients: ["client-1"] }));
+  assert.equal(await runStoreCli(argv, io), 2);
+  assert.equal(pg.writes, 0);
+  await seedBlob(blob, storeFixture());
+  const corruptTarget = postgresStandIn("{not json");
+  assert.equal(await runStoreCli(argv, storeIo({ blob, pg: corruptTarget }).io), 2);
+  assert.equal(corruptTarget.writes, 0);
+  assert.equal(lines.join("\n").includes("raw-code-key"), false);
+});
+
+await checkAsync("store refuses --since, missing flags off a terminal, and one store on both sides", async () => {
+  const blob = mockBlobFetch();
+  await seedBlob(blob, storeFixture());
+  const pg = postgresStandIn();
+  const { io, lines, opened } = storeIo({ blob, pg });
+  assert.equal(await runStoreCli(["sync", ...BLOB_TO_POSTGRES, "--apply", "--since", "2026-10-01T00:00:00Z"], io), 2);
+  assert.equal(await runStoreCli(["sync", "--from", "blob:token=LEGACY_BLOB_TOKEN", "--apply"], io), 2);
+  assert.match(lines.at(-1), /--to/);
+  assert.equal(await runStoreCli(["sync", "--from", "postgres", "--to", "postgres", "--apply"], io), 2);
+  assert.deepEqual(opened, []);
+  assert.equal(pg.writes, 0);
+  const bin = spawnSync(process.execPath, [join(root, "bin", "odoo-json2.mjs"), "store", "sync", "--from", "file"], {
+    cwd: tmpdir(),
+    encoding: "utf8",
+    input: "",
+  });
+  assert.equal(bin.status, 2);
+  assert.match(bin.stderr, /--to/);
+});
+
+await checkAsync("store blocks a record Postgres cannot hold and copies the rest", async () => {
+  const blob = mockBlobFetch();
+  const doc = storeFixture();
+  doc.clients["client-nul"] = { ...doc.clients["client-1"], client_id: "client-nul", client_name: "bad\u0000name" };
+  doc.accounts["field-nul"] = { ...doc.accounts.dev, id: "field-nul", "note\u0000": "x" };
+  await seedBlob(blob, doc);
+  const pg = postgresStandIn();
+  const { io, lines } = storeIo({ blob, pg });
+  assert.equal(await runStoreCli(["sync", ...BLOB_TO_POSTGRES, "--apply"], io), 0);
+  assertCopied(pg.doc());
+  assert.ok(lines.some((line) => line.startsWith("x clients/client-nul")));
+  assert.ok(lines.some((line) => line.startsWith("x accounts/field-nul")));
+  assert.equal(lines.join("\n").includes("\u0000"), false);
+});
+
+await checkAsync("store writes nothing when the target changes after the preview", async () => {
+  const blob = mockBlobFetch();
+  await seedBlob(blob, storeFixture());
+  const serverClient = { ...storeFixture().clients["client-1"], client_name: "written by the server" };
+  const loads = [{ found: false }, { found: true, text: JSON.stringify({ ...emptyStore(), clients: { "client-1": serverClient } }) }];
+  const pg = {
+    writes: 0,
+    load: async () => loads.shift(),
+    write: async () => {
+      pg.writes += 1;
+    },
+  };
+  assert.equal(await runStoreCli(["sync", ...BLOB_TO_POSTGRES, "--apply"], storeIo({ blob, pg }).io), 1);
+  assert.equal(pg.writes, 0);
+});
+
+await checkAsync("store names each record the target did not keep", async () => {
+  const blob = mockBlobFetch();
+  await seedBlob(blob, storeFixture());
+  const pg = postgresStandIn();
+  const write = pg.write;
+  pg.write = (doc) => write({ ...doc, accounts: {} });
+  const { io, lines } = storeIo({ blob, pg });
+  assert.equal(await runStoreCli(["sync", ...BLOB_TO_POSTGRES, "--apply"], io), 1);
+  assert.ok(lines.includes("Not verified: accounts/dev"));
+  assert.match(lines.at(-1), /Verified 2 of 3\.$/);
+});
+
+await checkAsync("store hides document secrets when a write error echoes the document", async () => {
+  const blob = mockBlobFetch();
+  await seedBlob(blob, storeFixture());
+  const pg = postgresStandIn();
+  pg.write = async (doc) => {
+    throw new Error(`invalid input syntax for type json. JSON data: ${JSON.stringify(doc)}`);
+  };
+  const { io, lines } = storeIo({ blob, pg });
+  assert.equal(await runStoreCli(["sync", ...BLOB_TO_POSTGRES, "--apply"], io), 1);
+  assert.match(lines.at(-1), /invalid input syntax/);
+  assertNoStoreSecrets(lines, blob);
+});
+
+await checkAsync("store asks for missing flags on a terminal and writes only after yes", async () => {
+  const blob = mockBlobFetch();
+  await seedBlob(blob, storeFixture());
+  const pg = postgresStandIn();
+  const argv = ["sync", "--from", "blob:token=LEGACY_BLOB_TOKEN"];
+  const declined = scriptedPrompt(["postgres", "", "n"]);
+  assert.equal(await runStoreCli(argv, storeIo({ blob, pg, prompt: declined }).io), 0);
+  assert.equal(pg.writes, 0);
+  assert.ok(declined.asked.some((question) => question.includes("[DATABASE_URL, set]")));
+  assert.equal(declined.asked.join("\n").includes("pw-9f3a"), false);
+  const accepted = scriptedPrompt(["postgres", "", "y"]);
+  assert.equal(await runStoreCli(argv, storeIo({ blob, pg, prompt: accepted }).io), 0);
+  assertCopied(pg.doc());
+  const untouched = postgresStandIn();
+  const complete = scriptedPrompt([]);
+  assert.equal(await runStoreCli(["sync", ...BLOB_TO_POSTGRES], storeIo({ blob, pg: untouched, prompt: complete }).io), 0);
+  assert.deepEqual(complete.asked, []);
+  assert.equal(untouched.writes, 0);
+});
+
+await checkAsync("store asks which side wins a differing record on a terminal", async () => {
+  const blob = mockBlobFetch();
+  await seedBlob(blob, storeFixture());
+  const renamed = { ...storeFixture().clients["client-1"], client_name: "renamed" };
+  const argv = ["sync", "--from", "blob:token=LEGACY_BLOB_TOKEN"];
+  const aborted = postgresStandIn({ ...emptyStore(), clients: { "client-1": renamed } });
+  assert.equal(await runStoreCli(argv, storeIo({ blob, pg: aborted, prompt: scriptedPrompt(["postgres", "", ""]) }).io), 2);
+  assert.equal(aborted.writes, 0);
+  const keptTarget = postgresStandIn({ ...emptyStore(), clients: { "client-1": renamed } });
+  assert.equal(await runStoreCli(argv, storeIo({ blob, pg: keptTarget, prompt: scriptedPrompt(["postgres", "", "t", "y"]) }).io), 0);
+  assert.deepEqual(keptTarget.doc().clients["client-1"], renamed);
+  const keptSource = postgresStandIn({ ...emptyStore(), clients: { "client-1": renamed } });
+  assert.equal(await runStoreCli(argv, storeIo({ blob, pg: keptSource, prompt: scriptedPrompt(["postgres", "", "s", "y"]) }).io), 0);
+  assert.deepEqual(keptSource.doc().clients["client-1"], storeFixture().clients["client-1"]);
+});
+
+await checkAsync("store refuses a pasted secret in a spec without printing it", async () => {
+  const blob = mockBlobFetch();
+  const { io, lines, opened } = storeIo({ blob, pg: postgresStandIn() });
+  assert.equal(await runStoreCli(["sync", "--from", "blob:token=vercel_blob_rw_pasted_9f3a7c", "--to", "postgres"], io), 2);
+  assert.equal(lines.at(-1), "blob token= names a variable that is not set.");
+  const pastedUrl = "postgres:url=postgres://odoo:pasted-pw@db.test/odoo";
+  assert.equal(await runStoreCli(["sync", "--from", "blob:token=LEGACY_BLOB_TOKEN", "--to", pastedUrl], io), 2);
+  assert.equal(lines.at(-1), "postgres url= takes the name of an environment variable, not its value.");
+  assert.deepEqual(opened, []);
+  const text = lines.join("\n");
+  assert.equal(text.includes("pasted_9f3a7c"), false);
+  assert.equal(text.includes("pasted-pw"), false);
+});
+
 await checkAsync("refused postgres connection hides the password", async () => {
   await import("pg");
   const password = "pw-do-not-leak-9f3a";
@@ -1032,6 +1593,11 @@ await checkAsync("refused postgres connection hides the password", async () => {
   const text = `${thrown.message}\n${thrown.stack}`;
   assert.equal(text.includes(password), false);
   assert.equal(text.includes(connectionString), false);
+});
+
+check("vercel adapter exports handler and disables bodyParser", () => {
+  assert.equal(typeof vercelHandler, "function");
+  assert.equal(vercelConfig?.api?.bodyParser, false);
 });
 
 const postgresTestUrl = process.env.ODOO_JSON2_TEST_DATABASE_URL || "";
@@ -1075,6 +1641,25 @@ if (!postgresTestUrl) {
     } finally {
       await admin.end().catch(() => undefined);
       await Promise.all(stores.map((store) => store.close()));
+    }
+  });
+
+  await checkAsync("postgres load reports a missing row, then the stored document", async () => {
+    const { Client } = await import("pg");
+    const admin = new Client({ connectionString: postgresTestUrl });
+    const store = createPostgresJsonStore({ connectionString: postgresTestUrl });
+    try {
+      await admin.connect();
+      await admin.query("DROP TABLE IF EXISTS public.odoo_json2_oauth_store");
+      assert.deepEqual(await store.load(), { found: false });
+      assert.deepEqual(await store.read(), emptyStore());
+      await store.write(sampleOAuthDocument());
+      const loaded = await store.load();
+      assert.equal(loaded.found, true);
+      assert.deepEqual(JSON.parse(loaded.text), sampleOAuthDocument());
+    } finally {
+      await store.close();
+      await admin.end().catch(() => undefined);
     }
   });
 
@@ -1375,6 +1960,17 @@ await checkAsync("preview branch workflow creates once, updates env in place, an
   assert.ok(hidden);
   assert.equal(hidden.message.includes(password), false);
   assert.equal(hidden.message.includes(uri), false);
+});
+
+check("tests do not hardcode /tmp/odoo-json2 paths", () => {
+  const testSrc = readFileSync(join(root, "test.mjs"), "utf8");
+  const hardcoded = testSrc.match(/["']\/tmp\/odoo-json2[^"']*["']/g) || [];
+  assert.deepEqual(hardcoded, [], `hardcoded /tmp paths in test.mjs: ${hardcoded.join(", ")}`);
+});
+
+check("tests leave no temp directories or files behind", () => {
+  const leaked = readdirSync(tmpdir()).filter((entry) => new RegExp(`^odoo-json2-.*-${process.pid}(?:$|-)`).test(entry));
+  assert.deepEqual(leaked, [], `leaked temp entries in ${tmpdir()}: ${leaked.join(", ")}`);
 });
 
 process.stderr.write(`\n${passed} passed, ${failed} failed\n`);

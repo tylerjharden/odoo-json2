@@ -12,7 +12,7 @@
 
 import { createServer } from "node:http";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -37,6 +37,13 @@ const CURSOR_REDIRECTS = [
   "cursor://anysphere.cursor-mcp/oauth/callback",
 ];
 
+const NOTION_REDIRECTS = [
+  "https://app.notion.com/workflows/mcp/oauth/callback",
+  "https://www.notion.so/workflows/mcp/oauth/callback",
+];
+
+const OAUTH_SCOPES = ["default", "odoo", "mcp"];
+
 function log(...args) {
   process.stderr.write(
     args.map((a) => (typeof a === "string" ? a : a instanceof Error ? a.stack || a.message : JSON.stringify(a))).join(" ") +
@@ -59,7 +66,7 @@ function safeEqual(a, b) {
   return timingSafeEqual(left, right);
 }
 
-const BLOB_API = process.env.VERCEL_BLOB_API_URL || "https://vercel.com/api/blob";
+const DEFAULT_BLOB_API = "https://vercel.com/api/blob";
 const BLOB_API_VERSION = "12";
 const DEFAULT_BLOB_PATH = "odoo-json2-oauth-store.json";
 const DEFAULT_KV_KEY = "odoo-json2-oauth-store";
@@ -77,22 +84,46 @@ const OAUTH_STORE_REVOKE = "REVOKE ALL ON TABLE public.odoo_json2_oauth_store FR
 const OAUTH_STORE_UPSERT =
   "INSERT INTO public.odoo_json2_oauth_store (id, doc) VALUES (1, $1::jsonb) ON CONFLICT (id) DO UPDATE SET doc = EXCLUDED.doc";
 
+export const OAUTH_MAPS = Object.freeze([
+  { name: "clients", copies: "always", secretKey: false, secretFields: [], printed: ["client_name"] },
+  { name: "codes", copies: "never", secretKey: true, secretFields: [], printed: [] },
+  { name: "tokens", copies: "unexpired", secretKey: true, secretFields: [], printed: ["kind", "accountId"] },
+  { name: "accounts", copies: "always", secretKey: false, secretFields: ["apiKey"], printed: ["name"] },
+]);
+
+for (const row of OAUTH_MAPS) {
+  const complete =
+    typeof row.name === "string" &&
+    ["always", "unexpired", "never"].includes(row.copies) &&
+    typeof row.secretKey === "boolean" &&
+    Array.isArray(row.secretFields) &&
+    Array.isArray(row.printed);
+  if (!complete) throw new Error(`OAUTH_MAPS row ${row.name} is incomplete`);
+}
+
 export function emptyStore() {
-  return { clients: {}, codes: {}, tokens: {}, accounts: {} };
+  return Object.fromEntries(OAUTH_MAPS.map(({ name }) => [name, {}]));
 }
 
 function normalizeStore(parsed) {
-  return {
-    clients: (parsed && parsed.clients) || {},
-    codes: (parsed && parsed.codes) || {},
-    tokens: (parsed && parsed.tokens) || {},
-    accounts: (parsed && parsed.accounts) || {},
-  };
+  return Object.fromEntries(OAUTH_MAPS.map(({ name }) => [name, (parsed && parsed[name]) || {}]));
+}
+
+function readLoaded(loaded) {
+  if (!loaded.found) return emptyStore();
+  try {
+    return normalizeStore(JSON.parse(loaded.text));
+  } catch {
+    return emptyStore();
+  }
 }
 
 export function createMemoryStore(initial = emptyStore()) {
   let data = structuredClone(initial);
   return {
+    load() {
+      return data == null ? { found: false } : { found: true, text: JSON.stringify(data) };
+    },
     read() {
       return data;
     },
@@ -104,17 +135,35 @@ export function createMemoryStore(initial = emptyStore()) {
 
 export function createFileStore(filePath) {
   const path = resolve(filePath);
-  mkdirSync(dirname(path), { recursive: true });
+
+  function load() {
+    try {
+      return { found: true, text: readFileSync(path, "utf8") };
+    } catch (err) {
+      if (err.code === "ENOENT") return { found: false };
+      throw err;
+    }
+  }
+
   return {
+    load,
     read() {
       try {
-        return normalizeStore(JSON.parse(readFileSync(path, "utf8")));
+        return readLoaded(load());
       } catch {
         return emptyStore();
       }
     },
     write(next) {
-      writeFileSync(path, JSON.stringify(next), { mode: 0o600 });
+      mkdirSync(dirname(path), { recursive: true });
+      const temp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+      try {
+        writeFileSync(temp, JSON.stringify(next), { mode: 0o600 });
+        renameSync(temp, path);
+      } catch (err) {
+        rmSync(temp, { force: true });
+        throw err;
+      }
     },
   };
 }
@@ -143,30 +192,31 @@ export function parseBlobStoreId(token) {
 }
 
 export function createBlobJsonStore(options = {}) {
-  const token = options.token || process.env.BLOB_READ_WRITE_TOKEN || "";
-  const pathname = options.pathname || process.env.ODOO_JSON2_BLOB_PATH || DEFAULT_BLOB_PATH;
+  const token = options.token || "";
+  const pathname = options.pathname || DEFAULT_BLOB_PATH;
   const fetchImpl = options.fetchImpl || fetch;
   const access = options.access || "private";
-  const apiUrl = (options.apiUrl || BLOB_API).replace(/\/$/, "");
+  const apiUrl = (options.apiUrl || DEFAULT_BLOB_API).replace(/\/$/, "");
   const storeId = options.storeId || parseBlobStoreId(token);
 
+  async function load() {
+    if (!storeId) throw new Error("Vercel Blob store id missing from BLOB_READ_WRITE_TOKEN");
+    const url = new URL(`https://${storeId}.${access}.blob.vercel-storage.com/${pathname}`);
+    url.searchParams.set("cache", "0");
+    const res = await fetchImpl(url.toString(), {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    if (res.status === 404) return { found: false };
+    if (!res.ok) {
+      throw new Error(`blob get ${res.status}: ${await res.text()}`);
+    }
+    return { found: true, text: await res.text() };
+  }
+
   return {
+    load,
     async read() {
-      if (!storeId) throw new Error("Vercel Blob store id missing from BLOB_READ_WRITE_TOKEN");
-      const url = new URL(`https://${storeId}.${access}.blob.vercel-storage.com/${pathname}`);
-      url.searchParams.set("cache", "0");
-      const res = await fetchImpl(url.toString(), {
-        headers: { authorization: `Bearer ${token}` },
-      });
-      if (res.status === 404) return emptyStore();
-      if (!res.ok) {
-        throw new Error(`blob get ${res.status}: ${await res.text()}`);
-      }
-      try {
-        return normalizeStore(JSON.parse(await res.text()));
-      } catch {
-        return emptyStore();
-      }
+      return readLoaded(await load());
     },
     async write(next) {
       const params = new URLSearchParams({ pathname });
@@ -191,9 +241,9 @@ export function createBlobJsonStore(options = {}) {
 }
 
 export function createKvJsonStore(options = {}) {
-  const base = (options.url || process.env.KV_REST_API_URL || "").replace(/\/$/, "");
-  const token = options.token || process.env.KV_REST_API_TOKEN || "";
-  const key = options.key || process.env.ODOO_JSON2_KV_KEY || DEFAULT_KV_KEY;
+  const base = (options.url || "").replace(/\/$/, "");
+  const token = options.token || "";
+  const key = options.key || DEFAULT_KV_KEY;
   const fetchImpl = options.fetchImpl || fetch;
 
   async function command(argv) {
@@ -211,16 +261,16 @@ export function createKvJsonStore(options = {}) {
     return res.json();
   }
 
+  async function load() {
+    const body = await command(["GET", key]);
+    if (body.result == null) return { found: false };
+    return { found: true, text: typeof body.result === "string" ? body.result : JSON.stringify(body.result) };
+  }
+
   return {
+    load,
     async read() {
-      const body = await command(["GET", key]);
-      if (body.result == null) return emptyStore();
-      try {
-        const parsed = typeof body.result === "string" ? JSON.parse(body.result) : body.result;
-        return normalizeStore(parsed);
-      } catch {
-        return emptyStore();
-      }
+      return readLoaded(await load());
     },
     async write(next) {
       await command(["SET", key, JSON.stringify(next)]);
@@ -228,7 +278,7 @@ export function createKvJsonStore(options = {}) {
   };
 }
 
-function connectionSecrets(connectionString) {
+export function connectionSecrets(connectionString) {
   const raw = String(connectionString ?? "");
   const found = [];
   if (raw) found.push(raw);
@@ -256,7 +306,7 @@ function connectionSecrets(connectionString) {
   return [...new Set(found)].sort((a, b) => b.length - a.length);
 }
 
-function redactText(text, secrets) {
+export function redactText(text, secrets) {
   let out = String(text ?? "");
   for (const secret of secrets) {
     if (!secret) continue;
@@ -329,11 +379,16 @@ export function createPostgresJsonStore({ connectionString }) {
     }
   }
 
+  async function load() {
+    const result = await query("SELECT doc::text AS text FROM public.odoo_json2_oauth_store WHERE id = 1");
+    if (result.rowCount === 0) return { found: false };
+    return { found: true, text: result.rows[0].text };
+  }
+
   return {
+    load,
     async read() {
-      const result = await query("SELECT doc FROM public.odoo_json2_oauth_store WHERE id = 1");
-      if (result.rowCount === 0) return emptyStore();
-      return normalizeStore(result.rows[0].doc);
+      return readLoaded(await load());
     },
     async write(next) {
       await query(OAUTH_STORE_UPSERT, [JSON.stringify(next)]);
@@ -348,6 +403,15 @@ export function createPostgresJsonStore({ connectionString }) {
   };
 }
 
+// jsonb rejects \u0000 in any string, object keys included.
+function holdsNul(value) {
+  if (typeof value === "string") return value.includes("\u0000");
+  if (value && typeof value === "object") {
+    return Object.entries(value).some(([key, item]) => holdsNul(key) || holdsNul(item));
+  }
+  return false;
+}
+
 export function selectStoreBackend(env = process.env) {
   if (env.BLOB_READ_WRITE_TOKEN) return "blob";
   if (env.KV_REST_API_URL && env.KV_REST_API_TOKEN) return "kv";
@@ -355,26 +419,46 @@ export function selectStoreBackend(env = process.env) {
   return "file";
 }
 
+export const STORE_KINDS = Object.freeze({
+  blob: {
+    slots: {
+      token: { env: "BLOB_READ_WRITE_TOKEN", secret: true },
+      path: { env: "ODOO_JSON2_BLOB_PATH", secret: false, fallback: DEFAULT_BLOB_PATH },
+      api: { env: "VERCEL_BLOB_API_URL", secret: false, fallback: DEFAULT_BLOB_API },
+    },
+    open: (config) => createBlobJsonStore({ token: config.token, pathname: config.path, apiUrl: config.api }),
+  },
+  kv: {
+    slots: {
+      url: { env: "KV_REST_API_URL", secret: true },
+      token: { env: "KV_REST_API_TOKEN", secret: true },
+      key: { env: "ODOO_JSON2_KV_KEY", secret: false, fallback: DEFAULT_KV_KEY },
+    },
+    open: (config) => createKvJsonStore({ url: config.url, token: config.token, key: config.key }),
+  },
+  postgres: {
+    slots: {
+      url: { env: "DATABASE_URL", secret: true },
+    },
+    open: (config) => createPostgresJsonStore({ connectionString: config.url }),
+    refuses: (key, value) => (holdsNul(key) || holdsNul(value) ? "postgres cannot store a NUL character" : null),
+  },
+  file: {
+    slots: {
+      path: { env: "ODOO_JSON2_STORE", secret: false, fallback: "data/store.json" },
+    },
+    open: (config) => createFileStore(config.path),
+  },
+});
+
 export function createRuntimeStore(env = process.env) {
   const backend = selectStoreBackend(env);
   assertPreviewStore(env, backend);
-  if (backend === "blob") {
-    return createBlobJsonStore({
-      token: env.BLOB_READ_WRITE_TOKEN,
-      pathname: env.ODOO_JSON2_BLOB_PATH || DEFAULT_BLOB_PATH,
-    });
-  }
-  if (backend === "kv") {
-    return createKvJsonStore({
-      url: env.KV_REST_API_URL,
-      token: env.KV_REST_API_TOKEN,
-      key: env.ODOO_JSON2_KV_KEY || DEFAULT_KV_KEY,
-    });
-  }
-  if (backend === "postgres") {
-    return createPostgresJsonStore({ connectionString: env.DATABASE_URL });
-  }
-  return createFileStore(env.ODOO_JSON2_STORE || resolve("data/store.json"));
+  const kind = STORE_KINDS[backend];
+  const config = Object.fromEntries(
+    Object.entries(kind.slots).map(([name, slot]) => [name, env[slot.env] || slot.fallback])
+  );
+  return kind.open(config);
 }
 
 async function readStore(store) {
@@ -437,14 +521,22 @@ export function lockedAccountFromAuthorizeQuery(query = {}) {
 
 function isAllowedRedirect(uri, registered = []) {
   if (!uri) return false;
-  if (CURSOR_REDIRECTS.includes(uri)) return true;
+  if (CURSOR_REDIRECTS.includes(uri) || NOTION_REDIRECTS.includes(uri)) return true;
   if (registered.includes(uri)) return true;
   try {
     const url = new URL(uri);
+    if (url.username || url.password || url.protocol !== "http:") return false;
     return url.hostname === "localhost" || url.hostname === "127.0.0.1";
   } catch {
     return false;
   }
+}
+
+function grantedScope(raw) {
+  const known = String(raw || "")
+    .split(/\s+/)
+    .filter((scope) => OAUTH_SCOPES.includes(scope));
+  return known.length ? known.join(" ") : "odoo";
 }
 
 function json(res, status, body, extraHeaders = {}) {
@@ -455,6 +547,7 @@ function json(res, status, body, extraHeaders = {}) {
     "access-control-allow-origin": "*",
     "access-control-allow-headers": "Authorization, Content-Type, Mcp-Session-Id, Accept",
     "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+    "access-control-expose-headers": "WWW-Authenticate, Mcp-Session-Id",
     ...extraHeaders,
   });
   res.end(raw);
@@ -472,12 +565,12 @@ function text(res, status, body, contentType = "text/plain; charset=utf-8") {
 function unauthorized(res, origin, suffix = "") {
   const metadata = suffix
     ? `${origin}/.well-known/oauth-protected-resource/mcp/${suffix}`
-    : `${origin}/.well-known/oauth-protected-resource`;
+    : `${origin}/.well-known/oauth-protected-resource/mcp`;
   json(
     res,
     401,
-    { error: "invalid_token", error_description: "Connect from the plugin Configure sheet (Environment Local → Connect)." },
-    { "www-authenticate": `Bearer realm="odoo-json2", resource_metadata="${metadata}"` }
+    { error: "invalid_token", error_description: "Sign in with OAuth, then send the access token as a Bearer token." },
+    { "www-authenticate": `Bearer realm="odoo-json2", error="invalid_token", resource_metadata="${metadata}"` }
   );
 }
 
@@ -504,7 +597,7 @@ export function authorizationServerMetadata(origin) {
     grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none"],
-    scopes_supported: ["default", "odoo"],
+    scopes_supported: OAUTH_SCOPES,
   };
 }
 
@@ -513,7 +606,7 @@ export function protectedResourceMetadata(origin, suffix = "") {
     resource: mcpResource(origin, suffix),
     authorization_servers: [origin],
     bearer_methods_supported: ["header"],
-    scopes_supported: ["default", "odoo"],
+    scopes_supported: OAUTH_SCOPES,
     resource_name: suffix ? `odoo-json2 ${suffix}` : "odoo-json2 MCP",
   };
 }
@@ -544,7 +637,7 @@ function authorizePage({ origin, query, error, locked = "" }) {
   .hint { color: #555; font-size: 13px; }
 </style></head><body>
 <h1>Connect an Odoo account</h1>
-<p>Connect this Cursor surface (Local, Cloud, or Cloud — ipp). Named Dev / Test / Prod slots are the <code>/mcp/dev</code>, <code>/mcp/test</code>, and <code>/mcp/prod</code> MCP URLs.</p>
+<p>Sign in to connect this MCP client. Named Dev / Test / Prod slots are the <code>/mcp/dev</code>, <code>/mcp/test</code>, and <code>/mcp/prod</code> URLs. <code>/mcp</code> asks you to choose an account.</p>
 ${err}
 <form method="post" action="/oauth/authorize?${escapeHtml(q)}">
   ${accountSelect}
@@ -605,6 +698,7 @@ export function createHttpHandler(options = {}) {
           "access-control-allow-origin": "*",
           "access-control-allow-headers": "Authorization, Content-Type, Mcp-Session-Id, Accept",
           "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+          "access-control-expose-headers": "WWW-Authenticate, Mcp-Session-Id",
         });
         res.end();
         return;
@@ -630,22 +724,24 @@ export function createHttpHandler(options = {}) {
           json(res, 400, { error: "invalid_client_metadata" });
           return;
         }
-        const redirectUris = Array.isArray(body.redirect_uris) ? body.redirect_uris.filter((u) => isAllowedRedirect(u)) : [];
-        if (!redirectUris.length) {
-          json(res, 400, { error: "invalid_redirect_uri", error_description: "Register a Cursor or localhost redirect URI." });
+        const redirectUris = Array.isArray(body.redirect_uris) ? body.redirect_uris.filter((u) => typeof u === "string") : [];
+        if (!redirectUris.length || redirectUris.some((u) => !isAllowedRedirect(u))) {
+          json(res, 400, { error: "invalid_redirect_uri", error_description: "Redirect URI is not an allowed MCP client callback." });
           return;
         }
         const clientId = token();
+        const clientName = typeof body.client_name === "string" && body.client_name ? body.client_name : "mcp";
         await mutate(store, (data) => {
           data.clients[clientId] = withPreviewStamp({
             client_id: clientId,
             redirect_uris: redirectUris,
             token_endpoint_auth_method: "none",
-            client_name: body.client_name || "cursor",
+            client_name: clientName,
           }, env);
         });
         json(res, 201, {
           client_id: clientId,
+          client_name: clientName,
           redirect_uris: redirectUris,
           token_endpoint_auth_method: "none",
           grant_types: ["authorization_code", "refresh_token"],
@@ -722,11 +818,13 @@ export function createHttpHandler(options = {}) {
             redirectUri,
             challenge,
             accountId,
+            scope: grantedScope(params.scope),
             exp: Date.now() + CODE_TTL_MS,
           }, env);
         });
         const next = new URL(redirectUri);
         next.searchParams.set("code", code);
+        next.searchParams.set("iss", origin);
         if (state) next.searchParams.set("state", state);
         res.writeHead(302, { location: next.toString(), "cache-control": "no-store" });
         res.end();
@@ -747,15 +845,15 @@ export function createHttpHandler(options = {}) {
           const refresh = token();
           await mutate(store, (data) => {
             delete data.codes[form.code];
-            data.tokens[access] = withPreviewStamp({ kind: "access", accountId: row.accountId, exp: Date.now() + ACCESS_TTL_MS }, env);
-            data.tokens[refresh] = withPreviewStamp({ kind: "refresh", accountId: row.accountId, exp: Date.now() + REFRESH_TTL_MS }, env);
+            data.tokens[access] = withPreviewStamp({ kind: "access", accountId: row.accountId, exp: Date.now() + ACCESS_TTL_MS, scope: row.scope || "odoo" }, env);
+            data.tokens[refresh] = withPreviewStamp({ kind: "refresh", accountId: row.accountId, exp: Date.now() + REFRESH_TTL_MS, scope: row.scope || "odoo" }, env);
           });
           json(res, 200, {
             access_token: access,
             refresh_token: refresh,
             token_type: "bearer",
             expires_in: Math.floor(ACCESS_TTL_MS / 1000),
-            scope: "odoo",
+            scope: row.scope || "odoo",
           });
           return;
         }
@@ -767,14 +865,14 @@ export function createHttpHandler(options = {}) {
           }
           const access = token();
           await mutate(store, (data) => {
-            data.tokens[access] = withPreviewStamp({ kind: "access", accountId: row.accountId, exp: Date.now() + ACCESS_TTL_MS }, env);
+            data.tokens[access] = withPreviewStamp({ kind: "access", accountId: row.accountId, exp: Date.now() + ACCESS_TTL_MS, scope: row.scope || "odoo" }, env);
           });
           json(res, 200, {
             access_token: access,
             refresh_token: form.refresh_token,
             token_type: "bearer",
             expires_in: Math.floor(ACCESS_TTL_MS / 1000),
-            scope: "odoo",
+            scope: row.scope || "odoo",
           });
           return;
         }
