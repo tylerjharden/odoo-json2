@@ -6,7 +6,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -79,6 +79,20 @@ async function checkAsync(name, fn) {
     ok(name);
   } catch (err) {
     fail(name, err);
+  }
+}
+
+function withTempDir(prefix, fn) {
+  const dir = mkdtempSync(join(tmpdir(), `odoo-json2-${prefix}-${process.pid}-`));
+  const cleanup = () => rmSync(dir, { recursive: true, force: true });
+  try {
+    const out = fn(dir);
+    if (out && typeof out.then === "function") return out.finally(cleanup);
+    cleanup();
+    return out;
+  } catch (err) {
+    cleanup();
+    throw err;
   }
 }
 
@@ -237,12 +251,12 @@ check("parseOdooOrigin rejects a path", () => {
 check("isEntrypoint follows npm bin symlinks", () => {
   const self = fileURLToPath(new URL("./server.mjs", import.meta.url));
   assert.equal(isEntrypoint(self, new URL("./server.mjs", import.meta.url).href), true);
-  const dir = join(tmpdir(), `odoo-json2-bin-${process.pid}`);
-  mkdirSync(dir, { recursive: true });
-  const link = join(dir, "odoo-json2");
-  symlinkSync(self, link);
-  assert.equal(isEntrypoint(link, new URL("./server.mjs", import.meta.url).href), true);
-  assert.equal(isEntrypoint(join(root, "test.mjs"), new URL("./server.mjs", import.meta.url).href), false);
+  withTempDir("bin", (dir) => {
+    const link = join(dir, "odoo-json2");
+    symlinkSync(self, link);
+    assert.equal(isEntrypoint(link, new URL("./server.mjs", import.meta.url).href), true);
+    assert.equal(isEntrypoint(join(root, "test.mjs"), new URL("./server.mjs", import.meta.url).href), false);
+  });
 });
 
 check("assertPathSegment rejects slash and ..", () => {
@@ -327,23 +341,24 @@ await checkAsync("MCP stdio initialize, tools/list, ping", async () => {
 });
 
 await checkAsync("MCP stdio via npm-style bin symlink (npx launch)", async () => {
-  const dir = join(tmpdir(), `odoo-json2-npx-${process.pid}`);
-  mkdirSync(join(dir, "node_modules", ".bin"), { recursive: true });
-  const link = join(dir, "node_modules", ".bin", "odoo-json2");
-  symlinkSync(join(root, "server.mjs"), link);
-  const client = spawnServer({}, link);
-  try {
-    const init = await client.request(1, "initialize", {
-      protocolVersion: "2025-03-26",
-      capabilities: {},
-      clientInfo: { name: "odoo-json2-test", version: "0.0.0" },
-    });
-    assert.deepEqual(init.result.serverInfo, { name: "odoo-json2", version: SERVER_VERSION });
-    const listed = await client.request(2, "tools/list", {});
-    assert.deepEqual(listed.result.tools.map((t) => t.name).sort(), ["odoo_call", "odoo_version"]);
-  } finally {
-    client.close();
-  }
+  await withTempDir("npx", async (dir) => {
+    mkdirSync(join(dir, "node_modules", ".bin"), { recursive: true });
+    const link = join(dir, "node_modules", ".bin", "odoo-json2");
+    symlinkSync(join(root, "server.mjs"), link);
+    const client = spawnServer({}, link);
+    try {
+      const init = await client.request(1, "initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "odoo-json2-test", version: "0.0.0" },
+      });
+      assert.deepEqual(init.result.serverInfo, { name: "odoo-json2", version: SERVER_VERSION });
+      const listed = await client.request(2, "tools/list", {});
+      assert.deepEqual(listed.result.tools.map((t) => t.name).sort(), ["odoo_call", "odoo_version"]);
+    } finally {
+      client.close();
+    }
+  });
 });
 
 await checkAsync("MCP stdio via package bin wrapper", async () => {
@@ -1057,10 +1072,12 @@ check("createRuntimeStore prefers Blob over a local file path", () => {
     ODOO_JSON2_STORE: "/tmp/should-not-use.json",
   });
   assert.equal(typeof store.read().then, "function");
-  const file = createRuntimeStore({ ODOO_JSON2_STORE: "/tmp/odoo-json2-runtime-file.json" });
-  assert.equal(typeof createFileStore, "function");
-  file.write({ clients: { x: 1 }, codes: {}, tokens: {}, accounts: {} });
-  assert.equal(file.read().clients.x, 1);
+  withTempDir("runtime-file", (dir) => {
+    const file = createRuntimeStore({ ODOO_JSON2_STORE: join(dir, "store.json") });
+    assert.equal(typeof createFileStore, "function");
+    file.write({ clients: { x: 1 }, codes: {}, tokens: {}, accounts: {} });
+    assert.equal(file.read().clients.x, 1);
+  });
 });
 
 check("selectStoreBackend precedence is blob, kv, postgres, then file", () => {
@@ -1108,14 +1125,16 @@ check("createRuntimeStore follows selectStoreBackend for blob, postgres, and fil
     DATABASE_URL: "postgres://odoo:pw@127.0.0.1:1/db",
   });
   assert.equal(typeof postgresStore.close, "function");
-  const file = createRuntimeStore({
-    DATABASE_URL: "",
-    KV_REST_API_TOKEN: "only-half",
-    ODOO_JSON2_STORE: "/tmp/odoo-json2-empty-database-url.json",
+  withTempDir("empty-db-url", (dir) => {
+    const file = createRuntimeStore({
+      DATABASE_URL: "",
+      KV_REST_API_TOKEN: "only-half",
+      ODOO_JSON2_STORE: join(dir, "store.json"),
+    });
+    assert.equal(file.close, undefined);
+    file.write({ clients: { y: 1 }, codes: {}, tokens: {}, accounts: {} });
+    assert.equal(file.read().clients.y, 1);
   });
-  assert.equal(file.close, undefined);
-  file.write({ clients: { y: 1 }, codes: {}, tokens: {}, accounts: {} });
-  assert.equal(file.read().clients.y, 1);
 });
 
 check("each store kind's default secret variables select that kind", () => {
@@ -1131,17 +1150,17 @@ check("each store kind's default secret variables select that kind", () => {
 
 await checkAsync("store load tells a missing document from a stored one", async () => {
   const doc = sampleOAuthDocument();
-  const dir = join(tmpdir(), `odoo-json2-load-${process.pid}`);
-  rmSync(dir, { recursive: true, force: true });
-  const path = join(dir, "store.json");
-  const file = createFileStore(path);
-  assert.deepEqual(file.load(), { found: false });
-  assert.deepEqual(file.read(), emptyStore());
-  file.write(doc);
-  assert.deepEqual(file.load(), { found: true, text: JSON.stringify(doc) });
-  writeFileSync(path, "{not json");
-  assert.deepEqual(file.load(), { found: true, text: "{not json" });
-  assert.deepEqual(file.read(), emptyStore());
+  withTempDir("load", (dir) => {
+    const path = join(dir, "store.json");
+    const file = createFileStore(path);
+    assert.deepEqual(file.load(), { found: false });
+    assert.deepEqual(file.read(), emptyStore());
+    file.write(doc);
+    assert.deepEqual(file.load(), { found: true, text: JSON.stringify(doc) });
+    writeFileSync(path, "{not json");
+    assert.deepEqual(file.load(), { found: true, text: "{not json" });
+    assert.deepEqual(file.read(), emptyStore());
+  });
 
   const blob = mockBlobFetch();
   const blobStore = createBlobJsonStore({ token: blob.token, fetchImpl: blob.fetchImpl });
@@ -1164,18 +1183,19 @@ await checkAsync("store load tells a missing document from a stored one", async 
 });
 
 check("file store creates its directory on write and replaces the file with mode 0600", () => {
-  const dir = join(tmpdir(), `odoo-json2-write-${process.pid}`);
-  rmSync(dir, { recursive: true, force: true });
-  const path = join(dir, "nested", "store.json");
-  const store = createFileStore(path);
-  assert.equal(existsSync(dir), false);
-  store.write(emptyStore());
-  assert.equal(statSync(path).mode & 0o777, 0o600);
-  chmodSync(path, 0o644);
-  store.write(sampleOAuthDocument());
-  assert.equal(statSync(path).mode & 0o777, 0o600);
-  assert.deepEqual(readdirSync(join(dir, "nested")), ["store.json"]);
-  assert.deepEqual(store.read(), sampleOAuthDocument());
+  withTempDir("write", (baseDir) => {
+    const dir = join(baseDir, "store-dir");
+    const path = join(dir, "nested", "store.json");
+    const store = createFileStore(path);
+    assert.equal(existsSync(dir), false);
+    store.write(emptyStore());
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    chmodSync(path, 0o644);
+    store.write(sampleOAuthDocument());
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    assert.deepEqual(readdirSync(join(dir, "nested")), ["store.json"]);
+    assert.deepEqual(store.read(), sampleOAuthDocument());
+  });
 });
 
 await checkAsync("blob and kv stores never fall back to ambient credentials", async () => {
@@ -1658,6 +1678,17 @@ if (!postgresTestUrl) {
     }
   });
 }
+
+check("tests do not hardcode /tmp/odoo-json2 paths", () => {
+  const testSrc = readFileSync(join(root, "test.mjs"), "utf8");
+  const hardcoded = testSrc.match(/["']\/tmp\/odoo-json2[^"']*["']/g) || [];
+  assert.deepEqual(hardcoded, [], `hardcoded /tmp paths in test.mjs: ${hardcoded.join(", ")}`);
+});
+
+check("tests leave no temp directories or files behind", () => {
+  const leaked = readdirSync(tmpdir()).filter((entry) => new RegExp(`^odoo-json2-.*-${process.pid}(?:$|-)`).test(entry));
+  assert.deepEqual(leaked, [], `leaked temp entries in ${tmpdir()}: ${leaked.join(", ")}`);
+});
 
 process.stderr.write(`\n${passed} passed, ${failed} failed\n`);
 if (failed) process.exit(1);
