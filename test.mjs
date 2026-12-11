@@ -44,6 +44,7 @@ import {
   lockedAccountFromAuthorizeQuery,
 } from "./http.mjs";
 import { runStoreCli } from "./store-cli.mjs";
+import vercelHandler, { config as vercelConfig } from "./api/index.mjs";
 
 const realFetch = globalThis.fetch.bind(globalThis);
 
@@ -1564,6 +1565,11 @@ await checkAsync("refused postgres connection hides the password", async () => {
   const text = `${thrown.message}\n${thrown.stack}`;
   assert.equal(text.includes(password), false);
   assert.equal(text.includes(connectionString), false);
+});
+
+check("vercel adapter exports handler and disables bodyParser", () => {
+  assert.equal(typeof vercelHandler, "function");
+  assert.equal(vercelConfig?.api?.bodyParser, false);
 });
 
 const postgresTestUrl = process.env.ODOO_JSON2_TEST_DATABASE_URL || "";
